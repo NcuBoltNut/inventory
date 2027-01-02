@@ -7,8 +7,8 @@
 const CLIENT_ID = '455066049916-d4tetee5e6bcqomj5ok483clucupb37a.apps.googleusercontent.com';
 
 // 工作表與欄位。程式依「標題文字」找欄位，所以欄位可以調換順序，但標題不要改。
-// 品項不集中放一張表：「分類」裡的每個分類各有一個同名分頁，缺少的分頁會自動建立。
-const ITEM_FIELDS = { id: '編號', name: '品名', spec: '規格', brand: '品牌', quantity: '總數', unit: '單位', min_quantity: '警戒值', location: '位置', note: '備註', cad: 'CAD連結', archived: '已移除' };
+// 品項按大類分頁：「分類」裡的每個大類各有一個同名分頁，缺少的分頁會自動建立。
+const ITEM_FIELDS = { id: '編號', category: '分類', name: '品名', spec: '規格', brand: '品牌', quantity: '總數', unit: '單位', min_quantity: '警戒值', location: '位置', note: '備註', cad: 'CAD連結', archived: '已移除' };
 const SHEETS = {
   categories: ['分類', { id: '編號', group_name: '大類', name: '名稱' }],
   loans: ['借用', { id: '編號', item_id: '品項編號', quantity: '數量', returned: '已還', borrower: '借用人', email: '借用人Email', purpose: '用途', due_date: '預計歸還', created_at: '借出時間' }],
@@ -158,10 +158,13 @@ function read(key) {
   }).filter((row) => fields.some((field) => row[field] !== '' && row[field] !== 0));
 }
 
-// 所有分類分頁裡的品項。分類名稱就是分頁名稱。
+const unique = (list) => list.filter((value, i) => list.indexOf(value) === i);
+const groupNames = () => unique(read('categories').filter((c) => c.name && c.group_name).map((c) => c.group_name));
+
+// 所有大類分頁裡的品項。_tab 記住這一列實際在哪個分頁。
 function readItems() {
-  return read('categories').filter((c) => c.name && findSheet(c.name)).reduce((all, c) => all.concat(
-    read(itemTable(c.name)).map((row) => Object.assign(row, { category: c.name }))), []);
+  return groupNames().filter((g) => RESERVED.indexOf(g) === -1 && findSheet(g)).reduce((all, g) => all.concat(
+    read(itemTable(g)).map((row) => Object.assign(row, { _tab: g }))), []);
 }
 
 // 使用者輸入若以 = + - @ 開頭，試算表會當成公式，所以前面加單引號。
@@ -217,22 +220,50 @@ function createSheet(table, rows) {
   return sheet;
 }
 
-function missingTabs() {
-  return read('categories').filter((c) => c.name && RESERVED.indexOf(c.name) === -1 && !findSheet(c.name));
+const missingTabs = () => groupNames().filter((g) => RESERVED.indexOf(g) === -1 && !findSheet(g));
+
+const createTabs = () => missingTabs().forEach((g) => createSheet(itemTable(g), []));
+
+// 舊版「一個分類一個分頁」的表：有「總數」欄但沒有「分類」欄
+function categoryTabs() {
+  return read('categories').filter((c) => c.name && RESERVED.indexOf(c.name) === -1).reduce((found, c) => {
+    [c.name, c.name + '（舊）'].forEach((title) => {
+      const sheet = findSheet(title);
+      if (!sheet) return;
+      const header = sheet.getDataRange().getValues()[0];
+      if (header.indexOf(ITEM_FIELDS.quantity) !== -1 && header.indexOf(ITEM_FIELDS.category) === -1) {
+        found.push({ sheet: sheet, title: title, category: c.name });
+      }
+    });
+    return found;
+  }, []);
 }
 
-const createTabs = () => missingTabs().forEach((c) => {
-  if (!findSheet(c.name)) createSheet(itemTable(c.name), []);
-});
-
-// 舊版資料搬到分類分頁。搬完把舊表改名並隱藏，當作備份。中途失敗可重跑，不會重複寫入。
+// 把舊版資料（單一「庫存」表，或各分類的分頁）搬到大類分頁。中途失敗可重跑，不會重複寫入。
 function migrate() {
-  if (!findSheet(OLD_ITEMS)) return;
+  if (!findSheet(OLD_ITEMS) && !categoryTabs().length) return;
   withLock(() => {
-    const old = findSheet(OLD_ITEMS);
-    if (!old) return;
-    const rows = read({ title: OLD_ITEMS, fields: Object.assign({ category: '分類' }, ITEM_FIELDS) })
-      .filter((r) => r.name);
+    const single = findSheet(OLD_ITEMS);
+    const split = categoryTabs();
+    if (!single && !split.length) return;
+    // 分類分頁可能和大類同名，先改名讓出名稱
+    split.forEach((tab) => {
+      if (tab.title === tab.category) { tab.title = tab.category + '（舊）'; tab.sheet.setName(tab.title); }
+    });
+
+    let rows = [];
+    if (single) {
+      rows = read({ title: OLD_ITEMS, fields: ITEM_FIELDS }).filter((r) => r.name);
+    }
+    const oldFields = Object.assign({}, ITEM_FIELDS);
+    delete oldFields.category;
+    split.forEach((tab) => {
+      const known = rows.map((r) => r.id);
+      rows = rows.concat(read({ title: tab.title, fields: oldFields })
+        .filter((r) => r.name && (!r.id || known.indexOf(r.id) === -1))
+        .map((r) => Object.assign(r, { category: tab.category })));
+    });
+
     const categories = read('categories');
     let categoryId = nextId(categories);
     rows.forEach((row) => {
@@ -244,14 +275,21 @@ function migrate() {
       }
     });
     createTabs();
-    let id = nextId(rows);
-    rows.forEach((row) => { if (!row.id) { row.id = id++; update({ title: OLD_ITEMS, fields: { id: ITEM_FIELDS.id } }, row._row, { id: row.id }); } });
-    categories.forEach((c) => {
-      const done = read(itemTable(c.name)).map((r) => r.id);
-      appendAll(itemTable(c.name), rows.filter((r) => r.category === c.name && done.indexOf(r.id) === -1));
+    const existing = readItems().map((r) => r.id);
+    let id = nextId(rows.concat(existing.map((n) => ({ id: n }))));
+    rows.forEach((row) => { if (!row.id) row.id = id++; });
+    const order = categories.map((c) => c.name);
+    rows.sort((a, b) => order.indexOf(a.category) - order.indexOf(b.category) || a.id - b.id);
+    groupNames().forEach((group) => {
+      const names = categories.filter((c) => c.group_name === group).map((c) => c.name);
+      appendAll(itemTable(group), rows.filter((r) => names.indexOf(r.category) !== -1 && existing.indexOf(r.id) === -1));
     });
-    old.setName(OLD_BACKUP);
-    old.hideSheet();
+
+    split.forEach((tab) => SpreadsheetApp.getActiveSpreadsheet().deleteSheet(tab.sheet));
+    if (single) {
+      single.setName(OLD_BACKUP);
+      single.hideSheet();
+    }
   });
 }
 
@@ -291,17 +329,30 @@ function record(user, item, kind, delta, person, note) {
 // 傳入已讀到的品項，沒有要補的就直接回傳，避免每個分頁讀兩次。
 function prepare(items) {
   const unnumbered = (row) => !row.id && row.name;
-  if (!read('categories').some(unnumbered) && !missingTabs().length && !items.some(unnumbered)) return items;
+  const names = read('categories').map((c) => c.name);
+  const unfiled = (row) => row.name && !row.archived && names.indexOf(row.category) === -1;
+  if (!read('categories').some(unnumbered) && !missingTabs().length
+    && !items.some(unnumbered) && !items.some(unfiled)) return items;
   withLock(() => {
-    const tables = () => read('categories').filter((c) => c.name && findSheet(c.name)).map((c) => itemTable(c.name));
     let categoryId = nextId(read('categories'));
     read('categories').filter((row) => !row.id && row.name)
       .forEach((row) => update('categories', row._row, { id: categoryId++ }));
     createTabs();
     let id = nextItemId();
-    tables().forEach((table) => {
-      read(table).filter((row) => !row.id && row.name)
-        .forEach((row) => update(table, row._row, { id: id++ }));
+    readItems().forEach((row) => {
+      if (unnumbered(row)) update(itemTable(row._tab), row._row, { id: id++ });
+    });
+    // 直接在分頁新增、分類欄空白或還沒登記的列：歸到這個大類
+    const categories = read('categories');
+    let newId = nextId(categories);
+    readItems().filter((row) => row.name && !row.archived && !categories.some((c) => c.name === row.category)).forEach((row) => {
+      let category = categories.find((c) => row.category ? c.name === row.category : c.group_name === row._tab);
+      if (!category) {
+        category = { id: newId++, group_name: row._tab, name: row.category || row._tab };
+        append('categories', category);
+        categories.push(category);
+      }
+      if (row.category !== category.name) update(itemTable(row._tab), row._row, { category: category.name });
     });
   });
   return readItems();
@@ -380,78 +431,96 @@ function stock(data, user) {
   const lent = lentOf(item.id, read('loans'));
   if (kind === 'out' && round(item.quantity - lent) < value) throw new AppError('庫存不足');
   const next = round(kind === 'count' ? value + lent : item.quantity + (kind === 'out' ? -value : value));
-  update(itemTable(item.category), item._row, { quantity: next });
+  update(itemTable(item._tab), item._row, { quantity: next });
   const label = { in: '入庫', out: '領用', count: '盤點' }[kind];
   record(user, item, label, round(next - item.quantity), user.name, text(data.note));
+}
+
+const groupOf = (category) => (read('categories').find((c) => c.name === category) || {}).group_name;
+
+// 把一列搬到另一個大類分頁
+function moveItem(item, group, changes) {
+  append(itemTable(group), Object.assign({}, item, changes));
+  sheetOf(itemTable(item._tab)).deleteRow(item._row);
+}
+
+// 沒有分類的大類：空分頁刪掉，還有移除紀錄的就改名隱藏備查
+function dropTab(group) {
+  const sheet = findSheet(group);
+  if (!sheet || RESERVED.indexOf(group) !== -1 || groupNames().indexOf(group) !== -1) return;
+  if (read(itemTable(group)).length) {
+    sheet.setName(group + '（已刪除 ' + Date.now() + '）');
+    sheet.hideSheet();
+  } else {
+    SpreadsheetApp.getActiveSpreadsheet().deleteSheet(sheet);
+  }
 }
 
 function itemSave(data) {
   const category = text(data.category, 40);
   const fields = {
-    name: text(data.name, 80), spec: text(data.spec, 80),
+    category: category, name: text(data.name, 80), spec: text(data.spec, 80),
     brand: text(data.brand, 40), unit: text(data.unit, 10) || '個',
     min_quantity: amount(data.min_quantity || 0), location: text(data.location, 80), note: text(data.note),
     cad: text(data.cad, 500),
   };
   if (!category || !fields.name) throw new AppError('分類和品名必填');
   if (fields.cad && !/^https:\/\//i.test(fields.cad)) throw new AppError('CAD 連結要以 https:// 開頭');
-  if (!read('categories').some((c) => c.name === category)) throw new AppError('分類不存在');
+  const group = groupOf(category);
+  if (!group) throw new AppError('分類不存在');
   createTabs();
   if (!data.id) {
     fields.id = nextItemId();
     fields.quantity = amount(data.quantity || 0);
-    return append(itemTable(category), fields);
+    return append(itemTable(group), fields);
   }
   const item = activeItem(data.id);
-  if (item.category === category) return update(itemTable(category), item._row, fields);
-  // 換分類：搬到另一個分頁
-  append(itemTable(category), Object.assign({}, item, fields));
-  sheetOf(itemTable(item.category)).deleteRow(item._row);
+  if (item._tab === group) return update(itemTable(group), item._row, fields);
+  moveItem(item, group, fields);
 }
 
 function itemArchive(data) {
   const item = activeItem(data.id);
   if (lentOf(item.id, read('loans')) > 0) throw new AppError('還有未歸還的借用，無法移除');
-  update(itemTable(item.category), item._row, { archived: '是' });
+  update(itemTable(item._tab), item._row, { archived: '是' });
 }
 
 function categorySave(data) {
   const name = text(data.name, 40);
   const group = text(data.group_name, 40);
   if (!name || !group) throw new AppError('大類和分類名稱必填');
-  // 分類名稱同時是分頁名稱
-  if (/[\[\]*?:\/\\]/.test(name) || /^'|'$/.test(name)) throw new AppError('分類名稱不能包含 [ ] * ? : / \\ 或以單引號開頭結尾');
-  if (RESERVED.indexOf(name) !== -1) throw new AppError('「' + name + '」是系統使用的名稱');
+  // 大類名稱同時是分頁名稱
+  if (/[\[\]*?:\/\\]/.test(group) || /^'|'$/.test(group)) throw new AppError('大類名稱不能包含 [ ] * ? : / \\ 或以單引號開頭結尾');
+  if (RESERVED.indexOf(group) !== -1) throw new AppError('「' + group + '」是系統使用的名稱');
   const rows = read('categories');
   if (rows.some((c) => c.name === name && c.id !== Number(data.id))) throw new AppError('分類名稱已存在');
   const current = data.id ? rows.find((c) => c.id === Number(data.id)) : null;
   if (data.id && !current) throw new AppError('找不到分類');
-  if ((!current || current.name !== name) && findSheet(name)) throw new AppError('已經有同名的分頁「' + name + '」');
+  if (groupNames().indexOf(group) === -1 && findSheet(group)) throw new AppError('已經有同名的分頁「' + group + '」');
   if (!current) {
     append('categories', { id: nextId(rows), group_name: group, name: name });
     return createTabs();
   }
-  if (current.name !== name && findSheet(current.name)) findSheet(current.name).setName(name);
+  const before = current.group_name;
+  const mine = readItems().filter((i) => i.category === current.name);
   update('categories', current._row, { name: name, group_name: group });
   createTabs();
+  // 由下往上處理，刪列才不會讓後面的列號跑掉
+  mine.sort((a, b) => b._row - a._row).forEach((item) => {
+    if (item._tab === group) update(itemTable(group), item._row, { category: name });
+    else moveItem(item, group, { category: name });
+  });
+  if (before !== group) dropTab(before);
 }
 
 function categoryDelete(data) {
   const current = read('categories').find((c) => c.id === Number(data.id));
   if (!current) throw new AppError('找不到分類');
-  const sheet = findSheet(current.name);
-  if (sheet) {
-    const rows = read(itemTable(current.name));
-    if (rows.some((i) => i.name && !i.archived)) throw new AppError('分類裡還有品項，無法刪除');
-    // 有移除過的品項就保留分頁備查
-    if (rows.length) {
-      sheet.setName(current.name + '（已刪除 ' + current.id + '）');
-      sheet.hideSheet();
-    } else {
-      SpreadsheetApp.getActiveSpreadsheet().deleteSheet(sheet);
-    }
+  if (readItems().some((i) => i.category === current.name && i.name && !i.archived)) {
+    throw new AppError('分類裡還有品項，無法刪除');
   }
   sheetOf(tableOf('categories')).deleteRow(current._row);
+  dropTab(current.group_name);
 }
 
 const ACTIONS = {
@@ -481,8 +550,8 @@ function setup() {
   const empty = !readItems().length;
   createTabs();
   if (empty && typeof SEED_ITEMS !== 'undefined') {
-    SEED_ITEMS.forEach((s, i) => append(itemTable(s[0]), {
-      id: i + 1, name: s[1], spec: s[2], brand: s[3], quantity: s[4], unit: s[5], min_quantity: 0, note: s[6],
+    SEED_ITEMS.forEach((s, i) => append(itemTable(groupOf(s[0])), {
+      id: i + 1, category: s[0], name: s[1], spec: s[2], brand: s[3], quantity: s[4], unit: s[5], min_quantity: 0, note: s[6],
     }));
   }
 }
