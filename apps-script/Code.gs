@@ -179,6 +179,21 @@ function append(key, record) {
   sheet.appendRow(line);
 }
 
+// 一次寫入多列，搬移資料時逐列寫會很慢
+function appendAll(key, records) {
+  if (!records.length) return;
+  const table = tableOf(key);
+  const sheet = sheetOf(table);
+  const values = sheet.getDataRange().getValues();
+  const col = columns(table, values[0]);
+  const lines = records.map((record) => {
+    const line = values[0].map(() => '');
+    Object.keys(col).forEach((field) => { if (record[field] !== undefined) line[col[field]] = safe(record[field]); });
+    return line;
+  });
+  sheet.getRange(values.length + 1, 1, lines.length, values[0].length).setValues(lines);
+}
+
 function update(key, rowNumber, changes) {
   const table = tableOf(key);
   const sheet = sheetOf(table);
@@ -233,8 +248,7 @@ function migrate() {
     rows.forEach((row) => { if (!row.id) { row.id = id++; update({ title: OLD_ITEMS, fields: { id: ITEM_FIELDS.id } }, row._row, { id: row.id }); } });
     categories.forEach((c) => {
       const done = read(itemTable(c.name)).map((r) => r.id);
-      rows.filter((r) => r.category === c.name && done.indexOf(r.id) === -1)
-        .forEach((r) => append(itemTable(c.name), r));
+      appendAll(itemTable(c.name), rows.filter((r) => r.category === c.name && done.indexOf(r.id) === -1));
     });
     old.setName(OLD_BACKUP);
     old.hideSheet();
