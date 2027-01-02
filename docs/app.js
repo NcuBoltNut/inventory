@@ -137,6 +137,12 @@ function render() {
     `顯示 ${shown.length} / ${items.length} 項，低庫存 ${items.filter(isLow).length} 項，待確認 ${items.filter(isUnsure).length} 項`;
 }
 
+// Google 雲端硬碟的單一檔案分享連結改成直接下載；其他連結照原樣
+function downloadUrl(url) {
+  const id = url.match(/^https:\/\/drive\.google\.com\/(?:file\/d\/|open\?id=)([\w-]+)/);
+  return id ? `https://drive.google.com/uc?export=download&id=${id[1]}` : url;
+}
+
 function itemRow(item) {
     const row = el('tr', '', isLow(item) ? 'item low' : 'item');
     const name = el('td', item.name);
@@ -146,6 +152,13 @@ function itemRow(item) {
     if (isLow(item)) stock.append(el('small', '低庫存'));
     const info = el('td', item.location);
     if (item.note) info.append(el('small', item.note, isUnsure(item) ? 'unsure' : ''));
+    if (/^https:\/\//i.test(item.cad)) {
+      const link = el('a', '下載 CAD', 'cad');
+      link.href = downloadUrl(item.cad);
+      link.target = '_blank';
+      link.rel = 'noopener';
+      info.append(link);
+    }
     const actions = el('td', '', 'actions');
     const lend = el('button', '借用', 'primary');
     lend.disabled = available(item) <= 0;
@@ -303,8 +316,8 @@ function openEdit(item) {
   form.elements.category.add(new Option('＋ 新增分類…', NEW_CATEGORY));
   if (picked.type === 'category') form.elements.category.value = picked.value;
   if (item) {
-    for (const key of ['category', 'name', 'spec', 'brand', 'unit', 'min_quantity', 'location', 'note']) {
-      form.elements[key].value = item[key];
+    for (const key of ['category', 'name', 'spec', 'brand', 'unit', 'min_quantity', 'location', 'note', 'cad']) {
+      form.elements[key].value = item[key] ?? '';
     }
   }
   $('#edit-title').textContent = item ? '編輯品項' : '新增品項';
@@ -389,8 +402,8 @@ $('#archive').onclick = () => {
 };
 
 $('#export').onclick = () => {
-  const keys = ['category', 'name', 'spec', 'brand', 'quantity', 'lent', 'unit', 'min_quantity', 'location', 'note'];
-  const header = ['分類', '品名', '規格', '品牌', '總數', '借出中', '單位', '警戒值', '位置', '備註'];
+  const keys = ['category', 'name', 'spec', 'brand', 'quantity', 'lent', 'unit', 'min_quantity', 'location', 'note', 'cad'];
+  const header = ['分類', '品名', '規格', '品牌', '總數', '借出中', '單位', '警戒值', '位置', '備註', 'CAD連結'];
   // 開頭是 = + - @ 的儲存格加上引號，避免 Excel 當成公式
   const cell = (v) => `"${String(v).replace(/^[=+\-@]/, "'$&").replace(/"/g, '""')}"`;
   const lines = [header, ...visibleItems().map((item) => keys.map((k) => item[k]))]

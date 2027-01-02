@@ -14,14 +14,18 @@ const SEED_ITEMS = [['皮帶輪', '皮帶輪', '5M 26T', '範例', 6, '個', '']
 function createBackend() {
   const sheets = {};
   const plain = (v) => (typeof v === 'string' && v.startsWith("'") ? v.slice(1) : v);
-  const makeSheet = () => {
+  const makeSheet = (name) => {
     const data = [];
     const put = (r, c, v) => {
       while (data.length < r) data.push([]);
       data[r - 1][c - 1] = plain(v);
     };
-    return {
+    const sheet = {
       data,
+      name,
+      hidden: false,
+      setName: (next) => { delete sheets[sheet.name]; sheet.name = next; sheets[next] = sheet; },
+      hideSheet: () => { sheet.hidden = true; },
       getDataRange: () => ({
         getValues: () => {
           const width = Math.max(...data.map((r) => r.length));
@@ -42,6 +46,7 @@ function createBackend() {
       getMaxRows: () => 1000,
       setFrozenRows: () => {},
     };
+    return sheet;
   };
   const cache = new Map();
   const context = vm.createContext({
@@ -49,7 +54,8 @@ function createBackend() {
     SpreadsheetApp: {
       getActiveSpreadsheet: () => ({
         getSheetByName: (name) => sheets[name] || null,
-        insertSheet: (name) => (sheets[name] = makeSheet()),
+        insertSheet: (name) => (sheets[name] = makeSheet(name)),
+        deleteSheet: (sheet) => { delete sheets[sheet.name]; },
       }),
       flush: () => {},
     },
@@ -89,6 +95,7 @@ function createBackend() {
   const post = (body) => JSON.parse(context.doPost({ postData: { contents: body } }).body);
   return {
     sheets,
+    insert: (name) => context.SpreadsheetApp.getActiveSpreadsheet().insertSheet(name),
     post,
     call: (email, action, data) => post(JSON.stringify({ token: email.includes(':') ? email : `test:${email}`, action, data })),
   };
